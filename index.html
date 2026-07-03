@@ -1,0 +1,550 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Cube Collector</title>
+<!-- ============================================================
+     CUBE COLLECTOR — a single-file Three.js game
+     Sections:
+       1. CSS  (HUD, overlays)
+       2. HTML (HUD elements, start / game-over screens)
+       3. JS   (audio, scene, player, spawning, AI, particles,
+                collisions, camera, game loop, UI wiring)
+     ============================================================ -->
+<style>
+  /* ---------- 1. CSS ---------- */
+  html, body { margin: 0; padding: 0; overflow: hidden; height: 100%;
+               font-family: 'Segoe UI', Arial, sans-serif; background: #000; }
+  canvas { display: block; }
+
+  /* HUD layer sits above the canvas but ignores the mouse */
+  #hud { position: fixed; inset: 0; pointer-events: none; z-index: 10;
+         color: #fff; text-shadow: 0 2px 4px rgba(0,0,0,.6); user-select: none; }
+
+  #score  { position: absolute; top: 16px; left: 20px;  font-size: 26px; font-weight: 700; }
+  #timer  { position: absolute; top: 16px; left: 50%; transform: translateX(-50%);
+            font-size: 24px; font-weight: 600; letter-spacing: 1px; }
+
+  /* Health bar (top-right) */
+  #healthWrap { position: absolute; top: 20px; right: 20px; width: 220px; }
+  #healthLabel { font-size: 13px; margin-bottom: 4px; text-align: right; opacity: .9; }
+  #healthBar  { height: 18px; background: rgba(0,0,0,.45); border: 2px solid rgba(255,255,255,.7);
+                border-radius: 10px; overflow: hidden; }
+  #healthFill { height: 100%; width: 100%; border-radius: 7px;
+                background: linear-gradient(90deg,#3ddc68,#9dfc4e);
+                transition: width .25s ease, background .25s ease; }
+
+  /* Red flash when taking damage */
+  #damageFlash { position: fixed; inset: 0; background: rgba(255,30,30,.45);
+                 opacity: 0; pointer-events: none; z-index: 20; transition: opacity .1s; }
+
+  /* Full-screen overlays (start / game over) */
+  .overlay { position: fixed; inset: 0; z-index: 30; display: flex; flex-direction: column;
+             align-items: center; justify-content: center; text-align: center;
+             background: radial-gradient(ellipse at center, rgba(10,20,50,.88), rgba(0,0,10,.95));
+             color: #fff; }
+  .overlay h1 { font-size: 54px; margin: 0 0 10px;
+                background: linear-gradient(90deg,#6ef,#a7f,#f7a);
+                -webkit-background-clip: text; background-clip: text; color: transparent; }
+  .overlay p  { font-size: 17px; line-height: 1.65; max-width: 520px; margin: 6px 0; opacity: .92; }
+  .overlay .keys { font-size: 15px; opacity: .8; }
+  .overlay kbd { background: rgba(255,255,255,.15); border: 1px solid rgba(255,255,255,.35);
+                 border-radius: 5px; padding: 2px 8px; margin: 0 2px; font-family: inherit; }
+  .overlay button { margin-top: 26px; font-size: 20px; font-weight: 700; padding: 14px 46px;
+                    border: none; border-radius: 40px; cursor: pointer; color: #fff;
+                    background: linear-gradient(135deg,#5b7cfa,#9b5bfa);
+                    box-shadow: 0 6px 24px rgba(100,100,255,.45);
+                    transition: transform .12s, box-shadow .12s; }
+  .overlay button:hover { transform: scale(1.06); box-shadow: 0 8px 30px rgba(120,120,255,.65); }
+  #finalScore { font-size: 30px; font-weight: 700; color: #ffd75e; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+
+<!-- ---------- 2. HTML: HUD + overlays ---------- -->
+<div id="hud">
+  <div id="score">Score: 0</div>
+  <div id="timer">0:00</div>
+  <div id="healthWrap">
+    <div id="healthLabel">HEALTH</div>
+    <div id="healthBar"><div id="healthFill"></div></div>
+  </div>
+</div>
+<div id="damageFlash"></div>
+
+<div id="startScreen" class="overlay">
+  <h1>CUBE COLLECTOR</h1>
+  <p>Collect the glowing golden cubes. Avoid the red hunters — they chase you!</p>
+  <p class="keys">
+    <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> / arrows to move &nbsp;•&nbsp;
+    <kbd>Space</kbd> to jump &nbsp;•&nbsp; drag mouse to orbit camera
+  </p>
+  <p class="keys">+10 per cube &nbsp;•&nbsp; −25 health per enemy hit &nbsp;•&nbsp; it gets harder over time…</p>
+  <button id="startBtn">▶ Start Game</button>
+</div>
+
+<div id="gameOverScreen" class="overlay hidden">
+  <h1>GAME OVER</h1>
+  <p id="finalScore">Final Score: 0</p>
+  <p id="finalTime"></p>
+  <button id="restartBtn">↻ Play Again</button>
+</div>
+
+<!-- Three.js via CDN (r128, global THREE) -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+
+<script>
+/* ============================================================
+   3. JAVASCRIPT
+   ============================================================ */
+'use strict';
+
+/* ------------------------------------------------------------
+   3a. AUDIO — tiny procedural synth using the Web Audio API.
+   No external files: every sound is an oscillator/noise envelope.
+   ------------------------------------------------------------ */
+const AudioSys = (() => {
+  let ctx = null;
+  function ensure() {                       // lazily create (needs user gesture)
+    if (!ctx) ctx = new (window.AudioContext || window.webkitAudioContext)();
+    if (ctx.state === 'suspended') ctx.resume();
+    return ctx;
+  }
+  // Generic enveloped oscillator beep
+  function tone(freqStart, freqEnd, dur, type, vol) {
+    const c = ensure();
+    const osc = c.createOscillator(), g = c.createGain();
+    osc.type = type;
+    osc.frequency.setValueAtTime(freqStart, c.currentTime);
+    osc.frequency.exponentialRampToValueAtTime(Math.max(freqEnd, 1), c.currentTime + dur);
+    g.gain.setValueAtTime(vol, c.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, c.currentTime + dur);
+    osc.connect(g).connect(c.destination);
+    osc.start(); osc.stop(c.currentTime + dur);
+  }
+  return {
+    unlock: ensure,
+    collect() {                              // cheerful ascending arpeggio
+      tone(660, 660, .09, 'sine', .25);
+      setTimeout(() => tone(880, 880, .09, 'sine', .25), 70);
+      setTimeout(() => tone(1320, 1320, .14, 'sine', .22), 140);
+    },
+    jump()   { tone(300, 640, .18, 'square', .12); },   // rising blip
+    damage() {                               // harsh descending buzz + noise burst
+      tone(220, 60, .35, 'sawtooth', .3);
+      const c = ensure();
+      const len = c.sampleRate * .2, buf = c.createBuffer(1, len, c.sampleRate);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+      const src = c.createBufferSource(), g = c.createGain();
+      src.buffer = buf; g.gain.value = .18;
+      src.connect(g).connect(c.destination); src.start();
+    },
+    gameOver() { tone(440, 55, 1.1, 'triangle', .3); }
+  };
+})();
+
+/* ------------------------------------------------------------
+   3b. SCENE SETUP — renderer, gradient sky, lights, ground
+   ------------------------------------------------------------ */
+const scene = new THREE.Scene();
+scene.fog = new THREE.Fog(0x1a2a4a, 60, 140);
+
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+document.body.appendChild(renderer.domElement);
+
+const camera = new THREE.PerspectiveCamera(65, innerWidth / innerHeight, .1, 500);
+
+// Gradient sky: a big inverted sphere with a vertical canvas gradient
+(function makeSky() {
+  const cv = document.createElement('canvas'); cv.width = 2; cv.height = 256;
+  const g = cv.getContext('2d');
+  const grad = g.createLinearGradient(0, 0, 0, 256);
+  grad.addColorStop(0, '#0b1b3f'); grad.addColorStop(.55, '#274a8f'); grad.addColorStop(1, '#7fb2e8');
+  g.fillStyle = grad; g.fillRect(0, 0, 2, 256);
+  const tex = new THREE.CanvasTexture(cv);
+  const sky = new THREE.Mesh(
+    new THREE.SphereGeometry(240, 24, 16),
+    new THREE.MeshBasicMaterial({ map: tex, side: THREE.BackSide, fog: false }));
+  scene.add(sky);
+})();
+
+// Lighting: soft ambient + shadow-casting directional "sun"
+scene.add(new THREE.AmbientLight(0xa0b4ff, .55));
+const sun = new THREE.DirectionalLight(0xfff2d9, 1.0);
+sun.position.set(30, 50, 20);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.camera.left = -60; sun.shadow.camera.right = 60;
+sun.shadow.camera.top = 60;   sun.shadow.camera.bottom = -60;
+scene.add(sun);
+
+// Ground: procedural checker texture painted on a canvas
+const ARENA = 45;                    // playable half-extent
+(function makeGround() {
+  const cv = document.createElement('canvas'); cv.width = cv.height = 512;
+  const g = cv.getContext('2d');
+  for (let y = 0; y < 16; y++) for (let x = 0; x < 16; x++) {
+    g.fillStyle = (x + y) % 2 ? '#2e7d4f' : '#256c43';
+    g.fillRect(x * 32, y * 32, 32, 32);
+    g.fillStyle = 'rgba(255,255,255,.04)';
+    g.fillRect(x * 32, y * 32, 32, 2);      // subtle grid highlight
+  }
+  const tex = new THREE.CanvasTexture(cv);
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping; tex.repeat.set(6, 6);
+  const ground = new THREE.Mesh(
+    new THREE.PlaneGeometry(ARENA * 2 + 20, ARENA * 2 + 20),
+    new THREE.MeshStandardMaterial({ map: tex, roughness: .9 }));
+  ground.rotation.x = -Math.PI / 2;
+  ground.receiveShadow = true;
+  scene.add(ground);
+})();
+
+/* ------------------------------------------------------------
+   3c. PLAYER — a shiny sphere with physics-y movement
+   ------------------------------------------------------------ */
+const PLAYER_R = 0.9;
+const player = new THREE.Mesh(
+  new THREE.SphereGeometry(PLAYER_R, 32, 24),
+  new THREE.MeshStandardMaterial({ color: 0x4da6ff, metalness: .35, roughness: .25,
+                                   emissive: 0x113355 }));
+player.castShadow = true;
+scene.add(player);
+
+const P = {                                   // player physics state
+  vel: new THREE.Vector3(),
+  onGround: true,
+  ACCEL: 55, FRICTION: 8, MAX_SPEED: 14,
+  GRAVITY: -32, JUMP_V: 13
+};
+
+/* ------------------------------------------------------------
+   3d. INPUT — keyboard + drag-to-orbit mouse
+   ------------------------------------------------------------ */
+const keys = {};
+addEventListener('keydown', e => {
+  keys[e.code] = true;
+  if (e.code === 'Space') e.preventDefault();     // stop page scroll
+});
+addEventListener('keyup', e => keys[e.code] = false);
+
+const cam = { yaw: 0, pitch: .42, dist: 13, shake: 0 };  // orbit state + shake amount
+let dragging = false, lastMX = 0, lastMY = 0;
+addEventListener('mousedown', e => { dragging = true; lastMX = e.clientX; lastMY = e.clientY; });
+addEventListener('mouseup',   () => dragging = false);
+addEventListener('mousemove', e => {
+  if (!dragging) return;
+  cam.yaw   -= (e.clientX - lastMX) * .005;
+  cam.pitch += (e.clientY - lastMY) * .004;
+  cam.pitch = Math.max(.08, Math.min(1.25, cam.pitch));  // clamp so camera stays sane
+  lastMX = e.clientX; lastMY = e.clientY;
+});
+addEventListener('wheel', e => {              // bonus: scroll to zoom
+  cam.dist = Math.max(7, Math.min(24, cam.dist + e.deltaY * .01));
+});
+
+/* ------------------------------------------------------------
+   3e. ENTITIES — collectibles, enemies, particles
+   ------------------------------------------------------------ */
+const collectibles = [], enemies = [], particles = [];
+const collectGeo = new THREE.BoxGeometry(1.1, 1.1, 1.1);
+const collectMat = new THREE.MeshStandardMaterial({ color: 0xffc93c, emissive: 0xaa7700,
+                                                    metalness: .6, roughness: .3 });
+const enemyGeo = new THREE.BoxGeometry(1.5, 1.5, 1.5);
+const enemyMat = new THREE.MeshStandardMaterial({ color: 0xe23b3b, emissive: 0x550000,
+                                                  metalness: .2, roughness: .5 });
+const particleGeo = new THREE.BoxGeometry(.22, .22, .22);
+
+function randXZ(minDistFromPlayer) {          // random arena position, away from player
+  let x, z, tries = 0;
+  do {
+    x = (Math.random() * 2 - 1) * ARENA;
+    z = (Math.random() * 2 - 1) * ARENA;
+  } while (++tries < 20 &&
+           Math.hypot(x - player.position.x, z - player.position.z) < minDistFromPlayer);
+  return { x, z };
+}
+
+function spawnCollectible() {
+  const m = new THREE.Mesh(collectGeo, collectMat.clone());
+  const p = randXZ(4);
+  m.position.set(p.x, 1.6 + Math.random() * 1.5, p.z);
+  m.castShadow = true;
+  m.userData = { baseY: m.position.y, phase: Math.random() * Math.PI * 2,
+                 spinX: .8 + Math.random(), spinY: 1 + Math.random() };
+  scene.add(m); collectibles.push(m);
+}
+
+function spawnEnemy() {
+  const m = new THREE.Mesh(enemyGeo, enemyMat.clone());
+  const p = randXZ(16);                       // never spawn on top of the player
+  m.position.set(p.x, .75, p.z);
+  m.castShadow = true;
+  m.userData = { speed: 3.2 + Math.random() * 1.2 + game.elapsed * .045 }; // scales with time
+  scene.add(m); enemies.push(m);
+}
+
+function burstParticles(pos, color) {         // collect / hit effect
+  for (let i = 0; i < 18; i++) {
+    const m = new THREE.Mesh(particleGeo, new THREE.MeshBasicMaterial({ color, transparent: true }));
+    m.position.copy(pos);
+    m.userData = {
+      vel: new THREE.Vector3((Math.random() - .5) * 9, Math.random() * 8 + 2, (Math.random() - .5) * 9),
+      life: .8
+    };
+    scene.add(m); particles.push(m);
+  }
+}
+
+/* ------------------------------------------------------------
+   3f. GAME STATE + UI refs
+   ------------------------------------------------------------ */
+const game = {
+  running: false, score: 0, health: 100, elapsed: 0,
+  invuln: 0,                                  // invulnerability timer (seconds)
+  spawnCollectTimer: 0, spawnEnemyTimer: 0
+};
+const ui = {
+  score: document.getElementById('score'),
+  timer: document.getElementById('timer'),
+  health: document.getElementById('healthFill'),
+  flash: document.getElementById('damageFlash'),
+  start: document.getElementById('startScreen'),
+  over: document.getElementById('gameOverScreen'),
+  finalScore: document.getElementById('finalScore'),
+  finalTime: document.getElementById('finalTime')
+};
+
+function resetGame() {
+  // clear leftover entities
+  [...collectibles, ...enemies, ...particles].forEach(m => scene.remove(m));
+  collectibles.length = enemies.length = particles.length = 0;
+  Object.assign(game, { running: true, score: 0, health: 100, elapsed: 0,
+                        invuln: 0, spawnCollectTimer: 0, spawnEnemyTimer: 0 });
+  player.position.set(0, PLAYER_R, 0);
+  P.vel.set(0, 0, 0); P.onGround = true;
+  cam.yaw = 0; cam.pitch = .42; cam.shake = 0;
+  for (let i = 0; i < 8; i++) spawnCollectible();   // initial pickups
+  for (let i = 0; i < 2; i++) spawnEnemy();         // initial hunters
+  updateHUD();
+}
+
+function updateHUD() {
+  ui.score.textContent = 'Score: ' + game.score;
+  const m = Math.floor(game.elapsed / 60), s = Math.floor(game.elapsed % 60);
+  ui.timer.textContent = m + ':' + String(s).padStart(2, '0');
+  const h = Math.max(0, game.health);
+  ui.health.style.width = h + '%';
+  ui.health.style.background = h > 50 ? 'linear-gradient(90deg,#3ddc68,#9dfc4e)'
+                          : h > 25 ? 'linear-gradient(90deg,#f5a623,#ffd75e)'
+                                   : 'linear-gradient(90deg,#e23b3b,#ff7b6b)';
+}
+
+function endGame() {
+  game.running = false;
+  AudioSys.gameOver();
+  ui.finalScore.textContent = 'Final Score: ' + game.score;
+  const m = Math.floor(game.elapsed / 60), s = Math.floor(game.elapsed % 60);
+  ui.finalTime.textContent = 'You survived ' + m + 'm ' + s + 's';
+  ui.over.classList.remove('hidden');
+}
+
+/* ------------------------------------------------------------
+   3g. PER-FRAME UPDATE LOGIC
+   ------------------------------------------------------------ */
+const tmpV = new THREE.Vector3();
+
+function updatePlayer(dt) {
+  // Camera-relative movement basis (flattened to XZ)
+  const fwd = new THREE.Vector3(-Math.sin(cam.yaw), 0, -Math.cos(cam.yaw));
+  const right = new THREE.Vector3(-fwd.z, 0, fwd.x);
+  const dir = new THREE.Vector3();
+  if (keys.KeyW || keys.ArrowUp)    dir.add(fwd);
+  if (keys.KeyS || keys.ArrowDown)  dir.sub(fwd);
+  if (keys.KeyD || keys.ArrowRight) dir.add(right);
+  if (keys.KeyA || keys.ArrowLeft)  dir.sub(right);
+
+  // Acceleration + friction => smooth start/stop rather than snapping
+  if (dir.lengthSq() > 0) {
+    dir.normalize();
+    P.vel.x += dir.x * P.ACCEL * dt;
+    P.vel.z += dir.z * P.ACCEL * dt;
+  }
+  const damp = Math.max(0, 1 - P.FRICTION * dt);
+  P.vel.x *= damp; P.vel.z *= damp;
+  const hSpeed = Math.hypot(P.vel.x, P.vel.z);
+  if (hSpeed > P.MAX_SPEED) { P.vel.x *= P.MAX_SPEED / hSpeed; P.vel.z *= P.MAX_SPEED / hSpeed; }
+
+  // Jump + gravity
+  if (keys.Space && P.onGround) {
+    P.vel.y = P.JUMP_V; P.onGround = false; AudioSys.jump();
+  }
+  P.vel.y += P.GRAVITY * dt;
+
+  player.position.addScaledVector(P.vel, dt);
+
+  // Ground collision
+  if (player.position.y <= PLAYER_R) {
+    player.position.y = PLAYER_R; P.vel.y = 0; P.onGround = true;
+  }
+  // Arena bounds
+  player.position.x = Math.max(-ARENA, Math.min(ARENA, player.position.x));
+  player.position.z = Math.max(-ARENA, Math.min(ARENA, player.position.z));
+
+  // Rolling-ball feel: spin the sphere with horizontal velocity
+  player.rotation.x += P.vel.z * dt / PLAYER_R;
+  player.rotation.z -= P.vel.x * dt / PLAYER_R;
+
+  // Blink while invulnerable
+  player.material.opacity = 1;
+  player.material.transparent = false;
+  if (game.invuln > 0) {
+    game.invuln -= dt;
+    player.material.transparent = true;
+    player.material.opacity = (Math.sin(game.elapsed * 30) > 0) ? .35 : .9;
+  }
+}
+
+function updateCollectibles(dt) {
+  for (let i = collectibles.length - 1; i >= 0; i--) {
+    const c = collectibles[i], u = c.userData;
+    c.rotation.x += u.spinX * dt;               // continuous rotation
+    c.rotation.y += u.spinY * dt;
+    c.position.y = u.baseY + Math.sin(game.elapsed * 2 + u.phase) * .35;  // bobbing
+
+    // Sphere-vs-cube (approx) collision with the player
+    if (c.position.distanceTo(player.position) < PLAYER_R + .95) {
+      burstParticles(c.position, 0xffc93c);
+      scene.remove(c); collectibles.splice(i, 1);
+      game.score += 10;
+      AudioSys.collect();
+      updateHUD();
+    }
+  }
+}
+
+function updateEnemies(dt) {
+  for (const e of enemies) {
+    // Simple chase AI: steer toward the player's XZ position
+    tmpV.subVectors(player.position, e.position); tmpV.y = 0;
+    const d = tmpV.length();
+    if (d > .01) {
+      tmpV.normalize();
+      e.position.addScaledVector(tmpV, e.userData.speed * dt);
+      e.rotation.y = Math.atan2(tmpV.x, tmpV.z);   // face the player
+    }
+    e.rotation.x += dt * 1.5;                      // menacing tumble
+
+    // Damage on contact (with i-frames)
+    if (game.invuln <= 0 && e.position.distanceTo(player.position) < PLAYER_R + 1.1) {
+      game.health -= 25;
+      game.invuln = 1.2;                           // brief invulnerability window
+      cam.shake = .55;                             // trigger screen shake
+      AudioSys.damage();
+      burstParticles(player.position, 0xff4444);
+      // Knock the player back away from the enemy
+      tmpV.subVectors(player.position, e.position).setY(0).normalize();
+      P.vel.addScaledVector(tmpV, 14); P.vel.y = 6; P.onGround = false;
+      // Red flash
+      ui.flash.style.opacity = 1;
+      setTimeout(() => ui.flash.style.opacity = 0, 120);
+      updateHUD();
+      if (game.health <= 0) endGame();
+    }
+  }
+}
+
+function updateParticles(dt) {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i], u = p.userData;
+    u.life -= dt;
+    if (u.life <= 0) { scene.remove(p); particles.splice(i, 1); continue; }
+    u.vel.y += P.GRAVITY * .6 * dt;
+    p.position.addScaledVector(u.vel, dt);
+    p.material.opacity = u.life / .8;
+    p.rotation.x += dt * 6; p.rotation.y += dt * 5;
+  }
+}
+
+function updateSpawning(dt) {
+  // Spawn intervals shrink as time passes => rising difficulty
+  game.spawnCollectTimer -= dt;
+  if (game.spawnCollectTimer <= 0 && collectibles.length < 20) {
+    spawnCollectible();
+    game.spawnCollectTimer = Math.max(1.2, 3 - game.elapsed * .02);
+  }
+  game.spawnEnemyTimer -= dt;
+  if (game.spawnEnemyTimer <= 0 && enemies.length < 14) {
+    spawnEnemy();
+    game.spawnEnemyTimer = Math.max(3.5, 9 - game.elapsed * .06);
+  }
+}
+
+function updateCamera(dt) {
+  // Desired orbit position around the player
+  const target = tmpV.set(
+    player.position.x + cam.dist * Math.sin(cam.yaw) * Math.cos(cam.pitch),
+    player.position.y + cam.dist * Math.sin(cam.pitch),
+    player.position.z + cam.dist * Math.cos(cam.yaw) * Math.cos(cam.pitch));
+  // Smooth (exponential) follow rather than hard attach
+  camera.position.lerp(target, 1 - Math.pow(.0001, dt));
+
+  // Screen shake: decaying random offset
+  if (cam.shake > 0) {
+    cam.shake = Math.max(0, cam.shake - dt * 1.4);
+    camera.position.x += (Math.random() - .5) * cam.shake;
+    camera.position.y += (Math.random() - .5) * cam.shake;
+    camera.position.z += (Math.random() - .5) * cam.shake;
+  }
+  camera.lookAt(player.position.x, player.position.y + 1, player.position.z);
+}
+
+/* ------------------------------------------------------------
+   3h. MAIN LOOP
+   ------------------------------------------------------------ */
+let lastT = performance.now();
+function loop(now) {
+  requestAnimationFrame(loop);
+  const dt = Math.min((now - lastT) / 1000, .05);   // clamp dt (tab-switch safety)
+  lastT = now;
+
+  if (game.running) {
+    game.elapsed += dt;
+    updatePlayer(dt);
+    updateCollectibles(dt);
+    updateEnemies(dt);
+    updateSpawning(dt);
+    updateHUD();
+  }
+  updateParticles(dt);      // particles keep animating even on game-over screen
+  updateCamera(dt);
+  renderer.render(scene, camera);
+}
+requestAnimationFrame(loop);
+
+/* ------------------------------------------------------------
+   3i. UI WIRING + RESIZE
+   ------------------------------------------------------------ */
+document.getElementById('startBtn').addEventListener('click', () => {
+  AudioSys.unlock();                    // user gesture unlocks audio
+  ui.start.classList.add('hidden');
+  resetGame();
+});
+document.getElementById('restartBtn').addEventListener('click', () => {
+  ui.over.classList.add('hidden');
+  resetGame();
+});
+addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>
